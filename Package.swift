@@ -301,8 +301,8 @@ let package = Package(
 
         .binaryTarget(
             name: "Libmpv",
-            url: "https://github.com/shikyo13/MPVKit/releases/download/1.0.0-retroguide.5/Libmpv.xcframework.zip",
-            checksum: "727ac8945176e6e1771cf9f56ba4a1cc3057cd022b38cb569910beaf924604ac"
+            url: "https://github.com/shikyo13/MPVKit/releases/download/1.0.0-retroguide.6/Libmpv.xcframework.zip",
+            checksum: "a1d5cd45c8d4b459ab4d1c2cdd79dfc270352ec5999029f21ea403ef5e91d63b"
         ),
         //AUTO_GENERATE_TARGETS_END//
     ]

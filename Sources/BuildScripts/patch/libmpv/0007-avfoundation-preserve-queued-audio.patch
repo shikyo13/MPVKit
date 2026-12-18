@@ -1,0 +1,245 @@
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -31,6 +31,7 @@
+ #import <CoreFoundation/CoreFoundation.h>
+ #import <CoreMedia/CoreMedia.h>
+ #include <unistd.h>
++#include <stdatomic.h>
+ 
+ // How much audio beyond the output latency is kept queued in the renderer.
+ // AVSampleBufferAudioRenderer accepts far more than it needs; feeding it
+@@ -40,10 +41,25 @@
+ // How long the feeding queue waits before checking again once enough is queued.
+ #define THROTTLE_WAIT_US 10000
+ 
++// Keep the buffers that may still be in the half-second renderer queue.
++// One extra slot covers the block that crosses the throttle threshold.
++#define BLOCKS_PER_SECOND 10
++#define RETAINED_BLOCKS ((QUEUE_AHEAD_NS * BLOCKS_PER_SECOND / 1000000000LL) + 2)
++
++static bool system_timing(void)
++{
++#if TARGET_OS_TV
++    if (@available(tvOS 27.0, *))
++        return true;
++#endif
++    return false;
++}
+ 
+ @interface AVObserver : NSObject {
+     struct ao *ao;
+-}
++    atomic_bool needs_recovery;
++}
++- (bool)takeRecovery;
+ - (void)handleRestartNotification:(NSNotification*)notification;
+ @end
+ 
+@@ -57,6 +73,9 @@
+     // Delay between enqueueing and hearing on the current route (about 2 s for
+     // AirPlay speakers such as HomePod, a few ms for HDMI).
+     int64_t latency_ns;
++    CMSampleBufferRef recent[RETAINED_BLOCKS];
++    int next;
++    int64_t paused_at;
+ };
+ 
+ static int64_t CMTimeGetNanoseconds(CMTime time)
+@@ -70,15 +89,87 @@
+     return CMTimeMake(time, 1000000000);
+ }
+ 
++static void clear_recent(struct priv *p)
++{
++    for (int i = 0; i < RETAINED_BLOCKS; i++) {
++        if (p->recent[i])
++            CFRelease(p->recent[i]);
++        p->recent[i] = NULL;
++    }
++    p->next = 0;
++    p->paused_at = -1;
++}
++
++// Run only on the renderer queue. The synchronizer keeps its time and rate
++// across an automatic flush. Re-submit only PCM the listener has not heard.
++// Do not read the same duration from mpv again or reset the audio clock.
++static void recover_if_needed(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    if (![p->observer takeRecovery])
++        return;
++
++    [p->renderer flush];
++    CMTime now = [p->synchronizer currentTime];
++    if (!CMTIME_IS_NUMERIC(now)) {
++        ao_request_reload(ao);
++        return;
++    }
++    int restored = 0;
++    for (int i = 0; i < RETAINED_BLOCKS; i++) {
++        CMSampleBufferRef sample = p->recent[(p->next + i) % RETAINED_BLOCKS];
++        if (!sample)
++            continue;
++        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
++        CMTime elapsed = CMTimeSubtract(now, pts);
++        int64_t skip = CMTimeConvertScale(elapsed, ao->samplerate,
++                          kCMTimeRoundingMethod_RoundTowardPositiveInfinity).value;
++        CMItemCount count = CMSampleBufferGetNumSamples(sample);
++        if (skip >= count)
++            continue;
++        if (skip <= 0) {
++            [p->renderer enqueueSampleBuffer:sample];
++            restored += count;
++            continue;
++        }
++        CMSampleBufferRef tail = NULL;
++        if (CMSampleBufferCopySampleBufferForRange(NULL, sample,
++                CFRangeMake(skip, count - skip), &tail) != noErr) {
++            ao_request_reload(ao);
++            return;
++        }
++        [p->renderer enqueueSampleBuffer:tail];
++        CFRelease(tail);
++        restored += count - skip;
++    }
++    p->paused_at = restored && p->synchronizer.rate == 0
++        ? CMTimeGetNanoseconds(now) : -1;
++    MP_VERBOSE(ao, "restored %d queued samples after renderer flush\n", restored);
++}
++
+ static void feed(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+     int samplerate = ao->samplerate;
+     int sstride = ao->sstride;
++
++    if (system_timing())
++        recover_if_needed(ao);
+ 
+     // Keep only the output latency plus a short margin queued; wait for it to
+     // play instead of racing ahead.
+     int64_t queued_until = p->end_time_av;
++    // AirPlay may hold its timebase still while it primes after a flush.
++    // Until the next refill, keep video timed to the renderer's actual
++    // playhead. Forcing playback to start at host time can drop audio.
++    if (p->paused_at >= 0 && p->synchronizer.rate != 0) {
++        CMTime time = [p->synchronizer currentTime];
++        if (CMTIME_IS_NUMERIC(time)) {
++            int64_t remaining = queued_until - CMTimeGetNanoseconds(time);
++            if (remaining > 0)
++                ao_refresh_end_time(ao, mp_time_ns() + remaining);
++        }
++    }
+     if (queued_until >= 0 &&
+         queued_until - CMTimeGetNanoseconds([p->synchronizer currentTime]) > p->latency_ns + QUEUE_AHEAD_NS)
+     {
+@@ -90,7 +181,7 @@
+     CMSampleBufferRef sample_buffer = NULL;
+     OSStatus err;
+ 
+-    int request_sample_count = samplerate / 10;
++    int request_sample_count = samplerate / BLOCKS_PER_SECOND;
+     int buffer_size = request_sample_count * sstride;
+     void *data[] = {CFAllocatorAllocate(NULL, buffer_size, 0)};
+ 
+@@ -107,6 +198,8 @@
+         ao_stop_streaming(ao);
+     }
+     if (real_sample_count == 0) {
++        if (!eof && system_timing())
++            usleep(THROTTLE_WAIT_US);
+         goto finish;
+     }
+ 
+@@ -149,10 +242,18 @@
+         goto error;
+     }
+ 
++    if (system_timing()) {
++        if (p->recent[p->next])
++            CFRelease(p->recent[p->next]);
++        p->recent[p->next] = (CMSampleBufferRef)CFRetain(sample_buffer);
++        p->next = (p->next + 1) % RETAINED_BLOCKS;
++    }
+     [p->renderer enqueueSampleBuffer:sample_buffer];
+ 
+     time_delta = CMTimeGetNanoseconds(CMTimeMake(real_sample_count, samplerate));
+     p->end_time_av = end_time_av + time_delta;
++    if (p->paused_at >= 0 && cur_time_av > p->paused_at + time_delta)
++        p->paused_at = -1;
+ 
+     goto finish;
+ 
+@@ -168,6 +269,8 @@
+ {
+     struct priv *p = ao->priv;
+ 
++    clear_recent(p);
++    [p->observer takeRecovery];
+     p->end_time_av = -1;
+     bool schedules_ahead = true;
+ #if TARGET_OS_IPHONE
+@@ -207,6 +310,7 @@
+         [p->renderer stopRequestingMediaData];
+         [p->renderer flush];
+         [p->synchronizer setRate:0];
++        clear_recent(p);
+     });
+ }
+ 
+@@ -250,10 +354,20 @@
+     self = [super init];
+     if (self) {
+         ao = _ao;
++        atomic_init(&needs_recovery, false);
+     }
+     return self;
+ }
++- (bool)takeRecovery {
++    return atomic_exchange(&needs_recovery, false);
++}
+ - (void)handleRestartNotification:(NSNotification*)notification {
++    if (system_timing()) {
++        // Notifications may arrive on any thread, even the feeding queue.
++        // Never restart playback or touch the ao lifetime from this callback.
++        atomic_store(&needs_recovery, true);
++        return;
++    }
+     // Use NSString -UTF8String (portable) instead of cfstr_get_cstr, whose
+     // implementation (osdep/utils-mac.c) is only built on macOS (Cocoa).
+     MP_WARN(ao, "restarting due to system notification; this will cause desync\n");
+diff --git a/audio/out/internal.h b/audio/out/internal.h
+--- a/audio/out/internal.h
++++ b/audio/out/internal.h
+@@ -200,6 +200,9 @@
+ 
+ // These functions can be called by AOs.
+ 
++// Pull outputs can refresh a queued deadline when their clock stalls.
++void ao_refresh_end_time(struct ao *ao, int64_t end_time_ns);
++
+ int ao_read_data(struct ao *ao, void **data, int samples, int64_t out_time_ns, bool *eof, bool pad_silence, bool blocking);
+ 
+ bool ao_chmap_sel_adjust(struct ao *ao, const struct mp_chmap_sel *s,
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -290,6 +290,17 @@
+             mp_mutex_unlock(&p->lock);
+     }
+     return r;
++}
++
++// Refresh the deadline without dequeuing additional samples. A pull driver
++// normally supplies it to ao_read_data, but a priming device may be full.
++void ao_refresh_end_time(struct ao *ao, int64_t end_time_ns)
++{
++    struct buffer_state *p = ao->buffer_state;
++    mp_mutex_lock(&p->lock);
++    if (p->streaming && p->playing && !p->paused)
++        p->end_time_ns = end_time_ns;
++    mp_mutex_unlock(&p->lock);
+ }
+ 
+ double ao_get_delay(struct ao *ao)
