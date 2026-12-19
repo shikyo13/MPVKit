@@ -1,0 +1,138 @@
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -55,11 +55,16 @@
+     return false;
+ }
+
++enum recovery_event {
++    AVF_CONFIGURATION_CHANGED = 1,
++    AVF_AUDIO_FLUSHED = 2,
++};
++
+ @interface AVObserver : NSObject {
+     struct ao *ao;
+-    atomic_bool needs_recovery;
+-}
+-- (bool)takeRecovery;
++    atomic_uint recovery_events;
++}
++- (unsigned)takeRecovery;
+ - (void)handleRestartNotification:(NSNotification*)notification;
+ @end
+
+@@ -76,6 +81,7 @@
+     CMSampleBufferRef recent[RETAINED_BLOCKS];
+     int next;
+     int64_t paused_at;
++    NSArray *wireless_route;
+ };
+
+ static int64_t CMTimeGetNanoseconds(CMTime time)
+@@ -100,14 +106,58 @@
+     p->paused_at = -1;
+ }
+
++// Compare the audio session only at startup and on renderer notifications.
++// A configuration advisory can arrive while AirPlay is still playing the
++// same format. Flushing at that point causes an audible interruption.
++static bool same_wireless_route(struct priv *p)
++{
++#if TARGET_OS_TV
++    @autoreleasepool {
++        AVAudioSession *session = AVAudioSession.sharedInstance;
++        NSMutableArray *outputs = [NSMutableArray array];
++        bool wireless = false;
++        for (AVAudioSessionPortDescription *port in session.currentRoute.outputs) {
++            if (!port.UID.length) {
++                wireless = false;
++                break;
++            }
++            wireless |= [port.portType isEqual:AVAudioSessionPortAirPlay];
++            [outputs addObject:port.UID];
++        }
++        double rate = session.sampleRate;
++        NSInteger channels = session.outputNumberOfChannels;
++        if (wireless && rate > 0 && channels > 0) {
++            NSArray *route = @[outputs, @(rate), @(channels)];
++            if ([p->wireless_route isEqualToArray:route])
++                return true;
++            [p->wireless_route release];
++            p->wireless_route = [route retain];
++        } else {
++            [p->wireless_route release];
++            p->wireless_route = nil;
++        }
++    }
++#endif
++    return false;
++}
++
+ // Run only on the renderer queue. The synchronizer keeps its time and rate
+ // across an automatic flush. Re-submit only PCM the listener has not heard.
+ // Do not read the same duration from mpv again or reset the audio clock.
+ static void recover_if_needed(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+-    if (![p->observer takeRecovery])
++    unsigned events = [p->observer takeRecovery];
++    if (!events)
+         return;
++
++    bool unchanged = same_wireless_route(p);
++    if (events == AVF_CONFIGURATION_CHANGED && unchanged &&
++        p->renderer.status == AVQueuedSampleBufferRenderingStatusRendering &&
++        p->synchronizer.rate > 0) {
++        MP_VERBOSE(ao, "keeping buffered audio on unchanged wireless output\n");
++        return;
++    }
+
+     [p->renderer flush];
+     CMTime now = [p->synchronizer currentTime];
+@@ -297,6 +347,8 @@
+         [p->synchronizer setDelaysRateChangeUntilHasSufficientMediaData:NO];
+         [p->synchronizer setRate:1 time:kCMTimeZero];
+     }
++    if (system_timing())
++        same_wireless_route(p);
+     [p->renderer requestMediaDataWhenReadyOnQueue:p->queue usingBlock:^{
+         feed(ao);
+     }];
+@@ -354,18 +406,25 @@
+     self = [super init];
+     if (self) {
+         ao = _ao;
+-        atomic_init(&needs_recovery, false);
++        atomic_init(&recovery_events, 0);
+     }
+     return self;
+ }
+-- (bool)takeRecovery {
+-    return atomic_exchange(&needs_recovery, false);
++- (unsigned)takeRecovery {
++    return atomic_exchange(&recovery_events, 0);
+ }
+ - (void)handleRestartNotification:(NSNotification*)notification {
+     if (system_timing()) {
+         // Notifications may arrive on any thread, even the feeding queue.
+         // Never restart playback or touch the ao lifetime from this callback.
+-        atomic_store(&needs_recovery, true);
++        unsigned event = AVF_AUDIO_FLUSHED;
++#if HAVE_MACOS_12_FEATURES
++        if (@available(tvOS 15.0, iOS 15.0, macOS 12.0, *)) {
++            if ([notification.name isEqual:AVSampleBufferAudioRendererOutputConfigurationDidChangeNotification])
++                event = AVF_CONFIGURATION_CHANGED;
++        }
++#endif
++        atomic_fetch_or(&recovery_events, event);
+         return;
+     }
+     // Use NSString -UTF8String (portable) instead of cfstr_get_cstr, whose
+@@ -500,6 +559,7 @@
+
+     stop(ao);
+
++    [p->wireless_route release];
+     [p->renderer release];
+     [p->synchronizer release];
+     dispatch_release(p->queue);
